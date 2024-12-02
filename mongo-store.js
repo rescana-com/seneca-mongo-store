@@ -1,30 +1,120 @@
-/* Copyright (c) 2010-2020 Richard Rodger and other contributors, MIT License */
+/* Copyright (c) 2010-2015 Richard Rodger, MIT License */
 'use strict'
 
-const Mongo = require('mongodb')
-const MongoClient = Mongo.MongoClient
+var _ = require('lodash')
+var Mongo = require('mongodb')
+var Dot = require('mongo-dot-notation')
+var MongoClient = Mongo.MongoClient
+var ObjectID = Mongo.ObjectID
 
-const { intern } = require('./lib/intern')
-
-const name = 'mongo-store'
+var name = 'mongo-store'
 
 /*
 native$ = object => use object as query, no meta settings
 native$ = array => use first elem as query, second elem as meta settings
 */
 
-const mongo_store = function mongo_store(options) {
-  const seneca = this
-  let desc
+function idstr(obj) {
+  return obj && obj.toHexString ? obj.toHexString() : '' + obj
+}
 
-  let dbinst = null
-  let dbclient = null
-  let collmap = {}
+function makeid(hexstr) {
+  if (_.isString(hexstr) && 24 === hexstr.length) {
+    try {
+      return ObjectID.createFromHexString(hexstr)
+    } catch (e) {
+      return hexstr
+    }
+  }
+
+  return hexstr
+}
+
+function fixquery(qent, q) {
+  var qq = {}
+
+  if (!q.native$) {
+    if (_.isString(q)) {
+      qq = {
+        _id: makeid(q)
+      }
+    } else if (_.isArray(q)) {
+      qq = {
+        _id: {
+          $in: q.map(id => {
+            return makeid(id)
+          })
+        }
+      }
+    } else {
+      if (q.id) {
+        if (Array.isArray(q.id)) {
+          q._id = q.id.map(id => {
+            return makeid(id)
+          })
+        } else {
+          q._id = makeid(q.id)
+        }
+
+        delete q.id
+      }
+
+      for (var qp in q) {
+        if (!qp.match(/\$$/)) {
+          if (Array.isArray(q[qp])) {
+            qq[qp] = { $in: q[qp] }
+          } else {
+            qq[qp] = q[qp]
+          }
+        }
+      }
+    }
+  } else {
+    qq = _.isArray(q.native$) ? q.native$[0] : q.native$
+  }
+
+  return qq
+}
+
+function metaquery(qent, q) {
+  var mq = {}
+
+  if (!q.native$) {
+    if (q.sort$) {
+      for (var sf in q.sort$) break
+      var sd = q.sort$[sf] < 0 ? 'descending' : 'ascending'
+      mq.sort = [[sf, sd]]
+    }
+
+    if (q.limit$) {
+      mq.limit = q.limit$ >= 0 ? q.limit$ : 0
+    }
+
+    if (q.skip$) {
+      mq.skip = q.skip$ >= 0 ? q.skip$ : 0
+    }
+
+    if (q.fields$) {
+      mq.fields = q.fields$
+    }
+  } else {
+    mq = _.isArray(q.native$) ? q.native$[1] : mq
+  }
+
+  return mq
+}
+
+module.exports = function(opts) {
+  var seneca = this
+  var desc
+
+  var dbinst = null
+  var dbclient = null
+  var collmap = {}
 
   function error(args, err, cb) {
     if (err) {
-      seneca.log.error('entity', err, args, { store: name })
-
+      seneca.log.error('entity', err, { store: name })
       cb(err)
       return true
     } else return false
@@ -33,8 +123,7 @@ const mongo_store = function mongo_store(options) {
   function configure(conf, cb) {
     // defer connection
     // TODO: expose connection action
-    //if (!_.isUndefined(conf.connect) && !conf.connect) {
-    if (false === conf.connect) {
+    if (!_.isUndefined(conf.connect) && !conf.connect) {
       return cb()
     }
 
@@ -48,32 +137,27 @@ const mongo_store = function mongo_store(options) {
     }
 
     conf.db = conf.db || conf.name
-
+    conf.options = conf.options || {}
     // Connect using the URI
-    return MongoClient.connect(
-      conf.uri,
-
-      { useUnifiedTopology: true },
-
-      function (err, client) {
-        if (err) {
-          return seneca.die('connect', err, conf)
-        }
-        dbclient = client
-        // Set the instance to use throughout the plugin
-        dbinst = client.db(conf.db)
-        seneca.log.debug('init', 'db open', conf.db)
-        cb(null)
+    MongoClient.connect(conf.uri, conf.options, function(err, client) {
+      if (err) {
+        return seneca.die('connect', err, conf)
       }
-    )
+      dbclient = client
+      // Set the instance to use throughout the plugin
+      dbinst = client.db(conf.db)
+      seneca.log.debug('init', 'db open', conf.db)
+      cb(null)
+    })
   }
 
   function getcoll(args, ent, cb) {
-    const canon = ent.canon$({ object: true })
-    const collname = (canon.base ? canon.base + '_' : '') + canon.name
+    var canon = ent.canon$({ object: true })
+
+    var collname = (canon.base ? canon.base + '_' : '') + canon.name
 
     if (!collmap[collname]) {
-      dbinst.collection(collname, function (err, coll) {
+      dbinst.collection(collname, function(err, coll) {
         if (!error(args, err, cb)) {
           collmap[collname] = coll
           cb(null, coll)
@@ -84,167 +168,107 @@ const mongo_store = function mongo_store(options) {
     }
   }
 
-  const store = {
+  var store = {
     name: name,
 
-    close: function (args, cb) {
+    close: function(args, cb) {
       if (dbclient) {
         dbclient.close(cb)
       } else return cb()
     },
 
-    save: function (msg, done) {
-      return getcoll(msg, msg.ent, function (err, coll) {
-        if (error(msg, err, done)) {
-          return
-        }
+    save: function(args, cb) {
+      var ent = args.ent
 
-        const is_update = null != msg.ent.id
+      var update = !!ent.id
 
-        if (is_update) {
-          return update(msg, coll, done)
-        }
+      getcoll(args, ent, function(err, coll) {
+        if (!error(args, err, cb)) {
+          var entp = {}
 
-        return create(msg, coll, done)
-      })
-
-      function create(msg, coll, done) {
-        const upsert_fields = isUpsert(msg)
-
-        if (null == upsert_fields) {
-          return createNew(msg, coll, done)
-        }
-
-        return doUpsert(upsert_fields, msg, coll, done)
-
-        function isUpsert(msg) {
-          if (!Array.isArray(msg.q.upsert$)) {
-            return null
-          }
-
-          const upsert_fields = msg.q.upsert$.filter((p) => !p.includes('$'))
-          const public_entdata = msg.ent.data$(false)
-
-          const is_upsert =
-            upsert_fields.length > 0 &&
-            upsert_fields.every((p) => p in public_entdata)
-
-          return is_upsert ? upsert_fields : null
-        }
-
-        function doUpsert(upsert_fields, msg, coll, done) {
-          const filter_by = upsert_fields.reduce((acc, field) => {
-            acc[field] = msg.ent[field]
-            return acc
-          }, {})
-
-          const public_entdata = msg.ent.data$(false)
-          const replacement = { $set: public_entdata }
-          const new_id = intern.ensure_id(msg.ent, options)
-
-          if (null != new_id) {
-            replacement.$setOnInsert = { _id: new_id }
-          }
-
-          return intern.attempt_upsert(
-            coll,
-            filter_by,
-            replacement,
-            (err, update) => {
-              if (error(msg, err, done)) {
-                return
-              }
-
-              const doc = update.value
-              const { ent } = msg
-
-              return finalizeSave('save/upsert', doc, ent, seneca, done)
-            }
-          )
-        }
-
-        function createNew(msg, coll, done) {
-          const new_doc = (function () {
-            const public_entdata = msg.ent.data$(false)
-            const id = intern.ensure_id(msg.ent, options)
-
-            const new_doc = Object.assign({}, public_entdata)
-
-            if (null != id) {
-              new_doc._id = id
-            }
-
-            return new_doc
-          })()
-
-          return coll.insertOne(new_doc, function (err, inserts) {
-            if (error(msg, err, done)) {
-              return
-            }
-
-            const doc = inserts.ops[0]
-            const { ent } = msg
-
-            return finalizeSave('save/insert', doc, ent, seneca, done)
+          var fields = ent.fields$()
+          fields.forEach(function(field) {
+            entp[field] = ent[field]
           })
-        }
-      }
 
-      function update(msg, coll, done) {
-        const ent = msg.ent
-        const entp = ent.data$(false)
-
-        const q = { _id: intern.makeid(ent.id) }
-        delete entp.id
-
-        let set = entp
-        let func = 'findOneAndReplace'
-
-        if (intern.should_merge(ent, options)) {
-          set = { $set: entp }
-          func = 'findOneAndUpdate'
-        }
-
-        coll[func](
-          q,
-          set,
-          { upsert: true, returnOriginal: false },
-          function (err, update) {
-            if (error(msg, err, done)) {
-              return
+          if (!update) {
+            var id
+            if (undefined !== ent.id$) {
+              id = ent.id$
+            } else if (opts.generate_id) {
+              id = opts.generate_id(ent)
             }
 
-            const doc = update.value
-            const { ent } = msg
+            entp._id = makeid(id)
 
-            return finalizeSave('save/update', doc, ent, seneca, done)
+            coll.insertOne(entp, function(err, inserts) {
+              if (!error(args, err, cb)) {
+                var entu = inserts.ops[0]
+                var fent = null
+                if (entu) {
+                  entu.id = idstr(entu._id)
+                  delete entu._id
+                  fent = ent.make$(_.cloneDeep(entu))
+                }
+                seneca.log.debug('save/insert', ent, desc)
+                cb(null, fent)
+              }
+            })
+          } else {
+            var q = { _id: makeid(ent.id) }
+            delete entp.id
+
+            var shouldMerge = true
+            if (opts.merge !== false && ent.merge$ === false) {
+              shouldMerge = false
+            }
+            if (opts.merge === false && ent.merge$ !== true) {
+              shouldMerge = false
+            }
+
+            var set = entp
+            var func = 'replaceOne'
+
+            if (shouldMerge) {
+              set = Dot.flatten(entp)
+              func = 'updateOne'
+            }
+
+            coll[func](q, set, { upsert: true }, function(err) {
+              if (!error(args, err, cb)) {
+                seneca.log.debug('save/update', ent, desc)
+                coll.findOne(q, {}, function(err, entu) {
+                  if (!error(args, err, cb)) {
+                    var fent = null
+                    if (entu) {
+                      entu.id = idstr(entu._id)
+                      delete entu._id
+                      fent = ent.make$(_.cloneDeep(entu))
+                    }
+                    cb(null, fent)
+                  }
+                })
+              }
+            })
           }
-        )
-      }
-
-      function finalizeSave(operation_name, doc, ent, seneca, done) {
-        const fent = intern.makeent(doc, ent, seneca)
-
-        seneca.log.debug(operation_name, ent, desc)
-
-        return done(null, fent)
-      }
+        }
+      })
     },
 
-    load: function (args, cb) {
-      const qent = args.qent
-      const q = args.q
+    load: function(args, cb) {
+      var qent = args.qent
+      var q = args.q
 
-      return getcoll(args, qent, function (err, coll) {
+      getcoll(args, qent, function(err, coll) {
         if (!error(args, err, cb)) {
-          const mq = intern.metaquery(q)
-          const qq = intern.fixquery(q, seneca, options)
+          var mq = metaquery(qent, q)
+          var qq = fixquery(qent, q)
 
-          return coll.findOne(qq, mq, function (err, entp) {
+          coll.findOne(qq, mq, function(err, entp) {
             if (!error(args, err, cb)) {
-              let fent = null
+              var fent = null
               if (entp) {
-                entp.id = intern.idstr(entp._id)
+                entp.id = idstr(entp._id)
                 delete entp._id
                 fent = qent.make$(entp)
               }
@@ -256,24 +280,24 @@ const mongo_store = function mongo_store(options) {
       })
     },
 
-    list: function (args, cb) {
-      const qent = args.qent
-      const q = args.q
+    list: function(args, cb) {
+      var qent = args.qent
+      var q = args.q
 
-      return getcoll(args, qent, function (err, coll) {
+      getcoll(args, qent, function(err, coll) {
         if (!error(args, err, cb)) {
-          const mq = intern.metaquery(q)
-          const qq = intern.fixquery(q, seneca, options)
+          var mq = metaquery(qent, q)
+          var qq = fixquery(qent, q)
 
-          return coll.find(qq, mq, function (err, cur) {
+          coll.find(qq, mq, function(err, cur) {
             if (!error(args, err, cb)) {
-              const list = []
+              var list = []
 
-              cur.each(function (err, entp) {
+              cur.each(function(err, entp) {
                 if (!error(args, err, cb)) {
                   if (entp) {
-                    let fent = null
-                    entp.id = intern.idstr(entp._id)
+                    var fent = null
+                    entp.id = idstr(entp._id)
                     delete entp._id
                     fent = qent.make$(entp)
                     list.push(fent)
@@ -289,55 +313,52 @@ const mongo_store = function mongo_store(options) {
       })
     },
 
-    remove: function (args, cb) {
-      const qent = args.qent
-      const q = args.q
+    remove: function(args, cb) {
+      var qent = args.qent
+      var q = args.q
 
-      const all = q.all$ // default false
-      const load = null == q.load$ ? false : q.load$ // default false
+      var all = q.all$ // default false
+      var load = _.isUndefined(q.load$) ? false : q.load$ // default false
 
-      getcoll(args, qent, function (err, coll) {
+      getcoll(args, qent, function(err, coll) {
         if (!error(args, err, cb)) {
-          const mq = intern.metaquery(q)
-          const qq = intern.fixquery(q, seneca, options)
+          var qq = fixquery(qent, q)
+          var mq = metaquery(qent, q)
 
           if (all) {
-            return coll.find(qq, mq, function (err, cur) {
+            coll.find(qq, mq, function(err, cur) {
               if (!error(args, err, cb)) {
-                const list = []
-                const toDelete = []
+                var list = []
+                var toDelete = []
 
-                cur.each(function (err, entp) {
+                cur.each(function(err, entp) {
                   if (!error(args, err, cb)) {
                     if (entp) {
-                      let fent = null
+                      var fent = null
                       if (entp) {
                         toDelete.push(entp._id)
-                        entp.id = intern.idstr(entp._id)
+                        entp.id = idstr(entp._id)
                         delete entp._id
                         fent = qent.make$(entp)
                       }
                       list.push(fent)
                     } else {
-                      coll.deleteMany(
-                        { _id: { $in: toDelete } },
-                        function (err) {
-                          seneca.log.debug('remove/all', q, desc)
-                          cb(err, null)
-                        }
-                      )
+                      coll.remove({ _id: { $in: toDelete } }, function(err) {
+                        seneca.log.debug('remove/all', q, desc)
+                        cb(err, null)
+                      })
                     }
                   }
                 })
               }
             })
           } else {
-            return coll.findOne(qq, mq, function (err, entp) {
+            coll.findOne(qq, mq, function(err, entp) {
               if (!error(args, err, cb)) {
                 if (entp) {
-                  return coll.deleteOne({ _id: entp._id }, {}, function (err) {
+                  coll.deleteOne({ _id: entp._id }, {}, function(err) {
                     seneca.log.debug('remove/one', q, entp, desc)
-                    const ent = load ? entp : null
+                    var ent = load ? entp : null
                     cb(err, ent)
                   })
                 } else cb(null)
@@ -348,10 +369,10 @@ const mongo_store = function mongo_store(options) {
       })
     },
 
-    native: function (args, done) {
-      dbinst.collection('seneca', function (err, coll) {
+    native: function(args, done) {
+      dbinst.collection('seneca', function(err, coll) {
         if (!error(args, err, done)) {
-          coll.findOne({}, {}, function (err) {
+          coll.findOne({}, {}, function(err) {
             if (!error(args, err, done)) {
               done(null, dbinst)
             } else {
@@ -362,31 +383,19 @@ const mongo_store = function mongo_store(options) {
           done(err)
         }
       })
-    },
+    }
   }
 
-  const meta = seneca.store.init(seneca, options, store)
+  var meta = seneca.store.init(seneca, opts, store)
   desc = meta.desc
 
-  seneca.add({ init: store.name, tag: meta.tag }, function (args, done) {
-    configure(options, function (err) {
-      if (err) {
+  seneca.add({ init: store.name, tag: meta.tag }, function(args, done) {
+    configure(opts, function(err) {
+      if (err)
         return seneca.die('store', err, { store: store.name, desc: desc })
-      }
-
       return done()
     })
   })
 
-  return {
-    name: store.name,
-    tag: meta.tag,
-    export: {
-      mongo: () => dbinst,
-    },
-  }
+  return { name: store.name, tag: meta.tag }
 }
-
-mongo_store.intern = intern
-
-module.exports = mongo_store

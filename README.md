@@ -3,11 +3,9 @@
 
 # seneca-mongo-store
 [![npm version][npm-badge]][npm-url]
-[![Build](https://github.com/senecajs/seneca-mongo-store/actions/workflows/build.yml/badge.svg)](https://github.com/senecajs/seneca-mongo-store/actions/workflows/build.yml)
+[![Build Status][travis-badge]][travis-url]
 [![Coveralls][BadgeCoveralls]][Coveralls]
 [![Dependency Status][david-badge]][david-url]
-[![Maintainability](https://api.codeclimate.com/v1/badges/5948324b4b0c8fbc6471/maintainability)](https://codeclimate.com/github/senecajs/seneca-mongo-store/maintainability)
-[![DeepScan grade](https://deepscan.io/api/teams/5016/projects/11815/branches/175630/badge/grade.svg)](https://deepscan.io/dashboard#view=project&tid=5016&pid=11815&bid=175630)
 [![Gitter chat][gitter-badge]][gitter-url]
 
 [![js-standard-style][standard-badge]][standard-style]
@@ -44,11 +42,10 @@ npm install seneca-mongo-store
 
 ```js
 var seneca = require('seneca')()
-seneca
-  .use("entity")
-  .use('mongo-store', {
-    uri: 'mongodb://120.0.0.1:27017/dbname'
-  })
+seneca.use('mongo-store', {
+  uri: 'mongodb://120.0.0.1:27017/dbname'
+})
+.use("entity")
 
 seneca.ready(function () {
   var apple = seneca.make$('fruit')
@@ -183,7 +180,7 @@ This address must be inserted into the test/mongo.test.js file as the value for 
 
 
 ## License
-Copyright (c) 2012 - 2021, Richard Rodger and other contributors.
+Copyright (c) 2012 - 2016, Richard Rodger and other contributors.
 Licensed under [MIT][].
 
 [MIT]: ./LICENSE.txt
