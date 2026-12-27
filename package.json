@@ -1,6 +1,6 @@
 {
   "name": "@tzpro/seneca-mongo-store",
-  "version": "1.5.1",
+  "version": "1.6.0",
   "description": "Seneca data store plugin for MongoDB",
   "main": "mongo-store.js",
   "repository": {
@@ -27,7 +27,7 @@
   "dependencies": {
     "lodash": "^4.17.15",
     "mongo-dot-notation": "^1.2.0",
-    "mongodb": "^3.2.2"
+    "mongodb": "4.17.2"
   },
   "devDependencies": {
     "async": "2",

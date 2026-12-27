@@ -5,7 +5,7 @@ var _ = require('lodash')
 var Mongo = require('mongodb')
 var Dot = require('mongo-dot-notation')
 var MongoClient = Mongo.MongoClient
-var ObjectID = Mongo.ObjectID
+var ObjectId = Mongo.ObjectId
 
 var name = 'mongo-store'
 
@@ -14,6 +14,14 @@ native$ = object => use object as query, no meta settings
 native$ = array => use first elem as query, second elem as meta settings
 */
 
+// Driver 4 runs callbacks inside a promise, so an error thrown by the caller's callback would
+// become an unhandled rejection. nextTick keeps it an uncaught exception, as with driver 3.
+function defer(cb) {
+  return function(err, res) {
+    process.nextTick(cb, err || null, res)
+  }
+}
+
 function idstr(obj) {
   return obj && obj.toHexString ? obj.toHexString() : '' + obj
 }
@@ -21,7 +29,7 @@ function idstr(obj) {
 function makeid(hexstr) {
   if (_.isString(hexstr) && 24 === hexstr.length) {
     try {
-      return ObjectID.createFromHexString(hexstr)
+      return ObjectId.createFromHexString(hexstr)
     } catch (e) {
       return hexstr
     }
@@ -76,6 +84,15 @@ function fixquery(qent, q) {
   return qq
 }
 
+function projection(fields) {
+  if (!_.isArray(fields)) return fields
+
+  return fields.reduce(function(out, field) {
+    out[field] = 1
+    return out
+  }, {})
+}
+
 function metaquery(qent, q) {
   var mq = {}
 
@@ -87,18 +104,26 @@ function metaquery(qent, q) {
     }
 
     if (q.limit$) {
-      mq.limit = q.limit$ >= 0 ? q.limit$ : 0
+      mq.limit = q.limit$ >= 0 ? Number(q.limit$) : 0
     }
 
     if (q.skip$) {
-      mq.skip = q.skip$ >= 0 ? q.skip$ : 0
+      mq.skip = q.skip$ >= 0 ? Number(q.skip$) : 0
     }
 
     if (q.fields$) {
-      mq.fields = q.fields$
+      mq.projection = projection(q.fields$)
     }
   } else {
-    mq = _.isArray(q.native$) ? q.native$[1] : mq
+    mq = (_.isArray(q.native$) && q.native$[1]) || mq
+
+    // Driver 4 ignores the old `fields` option and would return whole documents.
+    if (mq.fields) {
+      mq = _.omit(
+        _.assign({ projection: projection(mq.fields) }, mq),
+        'fields'
+      )
+    }
   }
 
   return mq
@@ -139,16 +164,20 @@ module.exports = function(opts) {
     conf.db = conf.db || conf.name
     conf.options = conf.options || {}
     // Connect using the URI
-    MongoClient.connect(conf.uri, conf.options, function(err, client) {
-      if (err) {
-        return seneca.die('connect', err, conf)
-      }
-      dbclient = client
-      // Set the instance to use throughout the plugin
-      dbinst = client.db(conf.db)
-      seneca.log.debug('init', 'db open', conf.db)
-      cb(null)
-    })
+    MongoClient.connect(
+      conf.uri,
+      conf.options,
+      defer(function(err, client) {
+        if (err) {
+          return seneca.die('connect', err, conf)
+        }
+        dbclient = client
+        // Set the instance to use throughout the plugin
+        dbinst = client.db(conf.db)
+        seneca.log.debug('init', 'db open', conf.db)
+        cb(null)
+      })
+    )
   }
 
   function getcoll(args, ent, cb) {
@@ -157,14 +186,23 @@ module.exports = function(opts) {
     var collname = (canon.base ? canon.base + '_' : '') + canon.name
 
     if (!collmap[collname]) {
-      dbinst.collection(collname, function(err, coll) {
-        if (!error(args, err, cb)) {
-          collmap[collname] = coll
-          cb(null, coll)
-        }
-      })
-    } else {
-      cb(null, collmap[collname])
+      try {
+        collmap[collname] = dbinst.collection(collname)
+      } catch (err) {
+        error(args, err, cb)
+        return
+      }
+    }
+
+    cb(null, collmap[collname])
+  }
+
+  // find() throws on a bad option instead of passing it to the callback
+  function findall(coll, qq, mq, cb) {
+    try {
+      coll.find(qq, mq).toArray(cb)
+    } catch (err) {
+      cb(err)
     }
   }
 
@@ -173,7 +211,7 @@ module.exports = function(opts) {
 
     close: function(args, cb) {
       if (dbclient) {
-        dbclient.close(cb)
+        dbclient.close(defer(cb))
       } else return cb()
     },
 
@@ -201,19 +239,28 @@ module.exports = function(opts) {
 
             entp._id = makeid(id)
 
-            coll.insertOne(entp, function(err, inserts) {
-              if (!error(args, err, cb)) {
-                var entu = inserts.ops[0]
-                var fent = null
-                if (entu) {
-                  entu.id = idstr(entu._id)
-                  delete entu._id
-                  fent = ent.make$(_.cloneDeep(entu))
+            // Driver 3 refused to insert keys that start with $ or contain a dot. Driver 4 does
+            // not check, so check here.
+            try {
+              Mongo.BSON.serialize(entp, { checkKeys: true })
+            } catch (err) {
+              error(args, err, cb)
+              return
+            }
+
+            // insertOne sets entp._id when it is missing
+            coll.insertOne(
+              entp,
+              defer(function(err) {
+                if (!error(args, err, cb)) {
+                  entp.id = idstr(entp._id)
+                  delete entp._id
+                  var fent = ent.make$(_.cloneDeep(entp))
+                  seneca.log.debug('save/insert', ent, desc)
+                  cb(null, fent)
                 }
-                seneca.log.debug('save/insert', ent, desc)
-                cb(null, fent)
-              }
-            })
+              })
+            )
           } else {
             var q = { _id: makeid(ent.id) }
             delete entp.id
@@ -234,22 +281,31 @@ module.exports = function(opts) {
               func = 'updateOne'
             }
 
-            coll[func](q, set, { upsert: true }, function(err) {
-              if (!error(args, err, cb)) {
-                seneca.log.debug('save/update', ent, desc)
-                coll.findOne(q, {}, function(err, entu) {
-                  if (!error(args, err, cb)) {
-                    var fent = null
-                    if (entu) {
-                      entu.id = idstr(entu._id)
-                      delete entu._id
-                      fent = ent.make$(_.cloneDeep(entu))
-                    }
-                    cb(null, fent)
-                  }
-                })
-              }
-            })
+            coll[func](
+              q,
+              set,
+              { upsert: true },
+              defer(function(err) {
+                if (!error(args, err, cb)) {
+                  seneca.log.debug('save/update', ent, desc)
+                  coll.findOne(
+                    q,
+                    {},
+                    defer(function(err, entu) {
+                      if (!error(args, err, cb)) {
+                        var fent = null
+                        if (entu) {
+                          entu.id = idstr(entu._id)
+                          delete entu._id
+                          fent = ent.make$(_.cloneDeep(entu))
+                        }
+                        cb(null, fent)
+                      }
+                    })
+                  )
+                }
+              })
+            )
           }
         }
       })
@@ -264,18 +320,22 @@ module.exports = function(opts) {
           var mq = metaquery(qent, q)
           var qq = fixquery(qent, q)
 
-          coll.findOne(qq, mq, function(err, entp) {
-            if (!error(args, err, cb)) {
-              var fent = null
-              if (entp) {
-                entp.id = idstr(entp._id)
-                delete entp._id
-                fent = qent.make$(entp)
+          coll.findOne(
+            qq,
+            mq,
+            defer(function(err, entp) {
+              if (!error(args, err, cb)) {
+                var fent = null
+                if (entp) {
+                  entp.id = idstr(entp._id)
+                  delete entp._id
+                  fent = qent.make$(entp)
+                }
+                seneca.log.debug('load', q, fent, desc)
+                cb(null, fent)
               }
-              seneca.log.debug('load', q, fent, desc)
-              cb(null, fent)
-            }
-          })
+            })
+          )
         }
       })
     },
@@ -289,26 +349,22 @@ module.exports = function(opts) {
           var mq = metaquery(qent, q)
           var qq = fixquery(qent, q)
 
-          coll.find(qq, mq, function(err, cur) {
-            if (!error(args, err, cb)) {
-              var list = []
-
-              cur.each(function(err, entp) {
-                if (!error(args, err, cb)) {
-                  if (entp) {
-                    var fent = null
-                    entp.id = idstr(entp._id)
-                    delete entp._id
-                    fent = qent.make$(entp)
-                    list.push(fent)
-                  } else {
-                    seneca.log.debug('list', q, list.length, list[0], desc)
-                    cb(null, list)
-                  }
-                }
-              })
-            }
-          })
+          findall(
+            coll,
+            qq,
+            mq,
+            defer(function(err, docs) {
+              if (!error(args, err, cb)) {
+                var list = docs.map(function(entp) {
+                  entp.id = idstr(entp._id)
+                  delete entp._id
+                  return qent.make$(entp)
+                })
+                seneca.log.debug('list', q, list.length, list[0], desc)
+                cb(null, list)
+              }
+            })
+          )
         }
       })
     },
@@ -326,63 +382,60 @@ module.exports = function(opts) {
           var mq = metaquery(qent, q)
 
           if (all) {
-            coll.find(qq, mq, function(err, cur) {
-              if (!error(args, err, cb)) {
-                var list = []
-                var toDelete = []
-
-                cur.each(function(err, entp) {
-                  if (!error(args, err, cb)) {
-                    if (entp) {
-                      var fent = null
-                      if (entp) {
-                        toDelete.push(entp._id)
-                        entp.id = idstr(entp._id)
-                        delete entp._id
-                        fent = qent.make$(entp)
-                      }
-                      list.push(fent)
-                    } else {
-                      coll.remove({ _id: { $in: toDelete } }, function(err) {
-                        seneca.log.debug('remove/all', q, desc)
-                        cb(err, null)
-                      })
-                    }
-                  }
-                })
-              }
-            })
-          } else {
-            coll.findOne(qq, mq, function(err, entp) {
-              if (!error(args, err, cb)) {
-                if (entp) {
-                  coll.deleteOne({ _id: entp._id }, {}, function(err) {
-                    seneca.log.debug('remove/one', q, entp, desc)
-                    var ent = load ? entp : null
-                    cb(err, ent)
+            findall(
+              coll,
+              qq,
+              mq,
+              defer(function(err, docs) {
+                if (!error(args, err, cb)) {
+                  var toDelete = docs.map(function(entp) {
+                    return entp._id
                   })
-                } else cb(null)
-              }
-            })
+                  coll.deleteMany(
+                    { _id: { $in: toDelete } },
+                    defer(function(err) {
+                      seneca.log.debug('remove/all', q, desc)
+                      cb(err, null)
+                    })
+                  )
+                }
+              })
+            )
+          } else {
+            coll.findOne(
+              qq,
+              mq,
+              defer(function(err, entp) {
+                if (!error(args, err, cb)) {
+                  if (entp) {
+                    coll.deleteOne(
+                      { _id: entp._id },
+                      {},
+                      defer(function(err) {
+                        seneca.log.debug('remove/one', q, entp, desc)
+                        var ent = load ? entp : null
+                        cb(err, ent)
+                      })
+                    )
+                  } else cb(null)
+                }
+              })
+            )
           }
         }
       })
     },
 
     native: function(args, done) {
-      dbinst.collection('seneca', function(err, coll) {
-        if (!error(args, err, done)) {
-          coll.findOne({}, {}, function(err) {
-            if (!error(args, err, done)) {
-              done(null, dbinst)
-            } else {
-              done(err)
-            }
-          })
-        } else {
-          done(err)
-        }
-      })
+      dbinst.collection('seneca').findOne(
+        {},
+        {},
+        defer(function(err) {
+          if (!error(args, err, done)) {
+            done(null, dbinst)
+          }
+        })
+      )
     }
   }
 
